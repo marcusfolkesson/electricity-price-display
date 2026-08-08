@@ -10,6 +10,8 @@ Features:
 - Cheapest contiguous window highlighted (default 3h, configurable via `--cheapest-window-hours`) — handy for scheduling appliances/EV charging
 - min/max price labels and a dashed "now" marker
 
+![Example rendered chart](docs/preview.png)
+
 ## Layout
 
 ```
@@ -20,6 +22,8 @@ electricity-price-display/
 ├── systemd/
 │   ├── electricity-price.service.template
 │   └── electricity-price.timer
+├── docs/
+│   └── preview.png              # example rendered chart, shown above
 ├── e-Paper/                    # git submodule: https://github.com/waveshare/e-Paper.git
 └── README.md
 ```
