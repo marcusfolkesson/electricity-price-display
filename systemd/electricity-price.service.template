@@ -1,0 +1,20 @@
+[Unit]
+Description=Render electricity price chart to e-Paper display
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=__SERVICE_USER__
+Group=__SERVICE_GROUP__
+WorkingDirectory=__INSTALL_DIR__
+EnvironmentFile=-/etc/electricity-price.env
+ExecStart=__PYTHON_BIN__ __INSTALL_DIR__/electricity_price.py
+# The e-Paper HAT is accessed over SPI/GPIO, which typically requires root
+# or membership in the gpio/spi groups. Re-run install.sh with a different
+# --user/--group if the defaults picked here don't have HAT access.
+Nice=10
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

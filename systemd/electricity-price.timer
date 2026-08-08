@@ -1,0 +1,13 @@
+[Unit]
+Description=Run electricity-price.service every hour
+
+[Timer]
+# Run at the top of every hour, plus once ~90s after boot so the display
+# updates promptly after a reboot.
+OnCalendar=hourly
+OnBootSec=90
+Persistent=true
+Unit=electricity-price.service
+
+[Install]
+WantedBy=timers.target
