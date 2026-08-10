@@ -68,7 +68,7 @@ cp "$SCRIPT_DIR/systemd/electricity-price.timer" /etc/systemd/system/electricity
 
 if [[ ! -f /etc/electricity-price.env ]]; then
     echo "Creating /etc/electricity-price.env (edit it and add your TIBBER_TOKEN)"
-    printf 'TIBBER_TOKEN=\n' > /etc/electricity-price.env
+    printf 'TIBBER_TOKEN=\n# Uncomment and set if you are not using the default epd7in5b_V2 panel:\n# ELECTRICITY_PRICE_DISPLAY=epd7in5_V2\n' > /etc/electricity-price.env
     chmod 600 /etc/electricity-price.env
 fi
 

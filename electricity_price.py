@@ -4,19 +4,26 @@
 electricity_price.py
 
 Renders a 48-hour electricity spot-price chart (fetched from the Tibber
-GraphQL API) onto a Waveshare 7.5" e-Paper B (black/white/red) display.
+GraphQL API) onto a Waveshare e-Paper display. Any of the two/three-color
+panels supported by the waveshare_epd driver library can be selected with
+--display (defaults to the 7.5" B black/white/red panel).
 
 Designed to be run unattended (e.g. from the bundled systemd timer), so it
 favors explicit logging, retries, and clean exit codes over interactivity.
 
 Usage:
-    electricity_price.py [--token TOKEN] [--dry-run] [--output FILE]
-                          [--log-file FILE] [--log-level LEVEL]
+    electricity_price.py [--token TOKEN] [--display MODEL] [--dry-run]
+                          [--output FILE] [--log-file FILE] [--log-level LEVEL]
 
 Configuration:
     The Tibber API token is read from the TIBBER_TOKEN environment variable
     by default, or can be passed explicitly with --token. Generate a token
     at https://developer.tibber.com/settings/access-token
+
+    The display model is read from the ELECTRICITY_PRICE_DISPLAY environment
+    variable, or passed explicitly with --display. It must match one of the
+    module names under e-Paper/RaspberryPi_JetsonNano/python/lib/waveshare_epd
+    (e.g. epd7in5b_V2, epd7in5_V2, epd4in2b_V2, epd2in13_V4, ...).
 
 Dependencies:
     pip install -r requirements.txt
@@ -24,6 +31,8 @@ Dependencies:
 from __future__ import annotations
 
 import argparse
+import importlib
+import inspect
 import logging
 import logging.handlers
 import os
@@ -32,7 +41,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import requests
 from PIL import Image, ImageDraw, ImageFont
@@ -56,6 +65,7 @@ if str(EPD_LIB_DIR) not in sys.path:
     sys.path.append(str(EPD_LIB_DIR))
 
 DEFAULT_LOG_FILE = "/var/log/electricity_price/electricity_price.log"
+DEFAULT_DISPLAY = "epd7in5b_V2"
 TIBBER_API_URL = "https://api.tibber.com/v1-beta/gql"
 TIBBER_QUERY = """
 {
@@ -203,6 +213,109 @@ def find_cheapest_window(
     return best_start, best_start + window_hours, best_sum / window_hours
 
 
+class DisplayError(RuntimeError):
+    """Raised when the requested e-Paper display model can't be loaded."""
+
+
+@dataclass
+class Display:
+    name: str
+    module: object
+    epd: object
+    width: int
+    height: int
+    supports_color: bool  # True if the panel has a second (red/yellow) buffer
+
+
+def load_display(name: str) -> Display:
+    """Import waveshare_epd.<name> and instantiate its EPD class.
+
+    Whether the panel supports a second ink color is detected generically
+    from the number of parameters its display() method takes (1 for plain
+    monochrome/palette panels, 2 for black+red/yellow panels), so this
+    works for any driver in the waveshare_epd package without needing a
+    hardcoded per-model list.
+    """
+    try:
+        module = importlib.import_module(f"waveshare_epd.{name}")
+        epd = module.EPD()
+    except Exception as exc:
+        raise DisplayError(
+            f"Could not load display model '{name}': {exc}. It must match a "
+            f"module name under {EPD_LIB_DIR / 'waveshare_epd'} (e.g. "
+            "epd7in5b_V2, epd7in5_V2, epd4in2b_V2, epd2in13_V4, ...). Note "
+            "that the underlying driver auto-detects the host platform at "
+            "import time, so this can also fail when run on a machine that "
+            "isn't the target Raspberry Pi/Jetson board."
+        ) from exc
+
+    param_count = len(inspect.signature(epd.display).parameters)
+    supports_color = param_count >= 2
+
+    return Display(
+        name=name,
+        module=module,
+        epd=epd,
+        width=epd.width,
+        height=epd.height,
+        supports_color=supports_color,
+    )
+
+
+# Fallback (width, height, supports_color) for common panels, used only by
+# --dry-run when the real hardware driver can't be imported on this host
+# (e.g. developing/previewing on a laptop instead of the target Pi/Jetson).
+# Real, non-dry-run rendering always uses load_display()'s live introspection.
+KNOWN_DISPLAY_SPECS: Dict[str, Tuple[int, int, bool]] = {
+    "epd7in5b_V2": (800, 480, True),
+    "epd7in5_V2": (800, 480, False),
+    "epd7in5_HD": (880, 528, False),
+    "epd7in5bc": (640, 384, True),
+    "epd4in2b_V2": (400, 300, True),
+    "epd4in2_V2": (400, 300, False),
+    "epd2in13_V4": (250, 122, False),
+    "epd2in13b_V4": (212, 104, True),
+}
+
+
+def resolve_display_for_dry_run(name: str) -> Display:
+    """Like load_display(), but falls back to a static spec table for
+    --dry-run previews when the real driver can't be imported here."""
+    try:
+        return load_display(name)
+    except DisplayError as exc:
+        if name not in KNOWN_DISPLAY_SPECS:
+            raise
+        width, height, supports_color = KNOWN_DISPLAY_SPECS[name]
+        log.warning(
+            "Could not load the real '%s' driver (%s); using known "
+            "dimensions for the dry-run preview instead.", name, exc,
+        )
+        return Display(
+            name=name, module=None, epd=None,
+            width=width, height=height, supports_color=supports_color,
+        )
+
+
+def _draw_hatched_bar(draw: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int, spacing: int = 4) -> None:
+    """Draw a bar outline filled with 45-degree hatch lines, clipped to the
+    bar's bounds. Used as the "expensive" visual cue on monochrome (no red
+    ink) displays, so it stays distinguishable from solid-black normal bars."""
+    draw.rectangle((x0, y0, x1, y1), outline=0)
+    bar_h = y1 - y0
+    for offset in range(-bar_h, (x1 - x0) + 1, spacing):
+        x_start, y_start = x0 + offset, y1
+        x_end, y_end = x0 + offset + bar_h, y0
+        if x_start < x0:
+            y_start -= (x0 - x_start)
+            x_start = x0
+        if x_end > x1:
+            y_end += (x_end - x1)
+            x_end = x1
+        if x_start <= x_end:
+            draw.line((x_start, y_start, x_end, y_end), fill=0)
+
+
 def draw_price_chart(
     width: int,
     height: int,
@@ -211,11 +324,21 @@ def draw_price_chart(
     font_small: ImageFont.FreeTypeFont,
     font_callout: ImageFont.FreeTypeFont,
     cheapest_window_hours: int = 3,
-) -> Tuple[Image.Image, Image.Image]:
+    supports_color: bool = True,
+) -> Tuple[Image.Image, Optional[Image.Image]]:
     black_img = Image.new("1", (width, height), 255)
-    red_img = Image.new("1", (width, height), 255)
     draw_b = ImageDraw.Draw(black_img)
-    draw_r = ImageDraw.Draw(red_img)
+
+    if supports_color:
+        red_img: Optional[Image.Image] = Image.new("1", (width, height), 255)
+        draw_r = ImageDraw.Draw(red_img)
+    else:
+        # No second ink color available: emphasis elements (accents, "now"
+        # marker, cheapest-window bracket) land on the single black layer
+        # instead, and "expensive" bars use a hatched fill rather than
+        # solid black so they stay visually distinct from normal bars.
+        red_img = None
+        draw_r = draw_b
 
     currency = prices[0].currency if prices else ""
     values = [p.total for p in prices]
@@ -258,7 +381,7 @@ def draw_price_chart(
     # --- Chart geometry ---
     margin_left = 55
     margin_right = 15
-    margin_top = 72
+    margin_top = 88
     margin_bottom = 66
     chart_x0 = margin_left
     chart_y0 = margin_top
@@ -295,13 +418,17 @@ def draw_price_chart(
         y1 = chart_y1
 
         if p.is_expensive:
-            draw_r.rectangle((x0, y0, x1, y1), fill=0)
+            if supports_color:
+                draw_r.rectangle((x0, y0, x1, y1), fill=0)
+            else:
+                _draw_hatched_bar(draw_b, x0, y0, x1, y1)
         else:
             draw_b.rectangle((x0, y0, x1, y1), outline=0, fill=0)
 
         if p.is_very_expensive:
             # extra marker above the bar to distinguish "very expensive"
-            # from plain "expensive" hours, since both share the red fill.
+            # from plain "expensive" hours, since both otherwise share the
+            # same fill (solid red, or hatching, depending on the display).
             mid_x = (x0 + x1) // 2
             draw_r.polygon(
                 [(mid_x - 4, y0 - 3), (mid_x + 4, y0 - 3), (mid_x, y0 - 10)],
@@ -313,13 +440,15 @@ def draw_price_chart(
             draw_b.text((x0, chart_y1 + 4), hour_label, font=font_small, fill=0)
             draw_b.line((x0, chart_y1, x0, chart_y1 + 3), fill=0)
 
-    # "now" marker: dashed vertical line through the first (current) bar
+    # "now" marker: small downward-pointing triangle above the chart, so it
+    # stays visible regardless of how the current bar itself is filled.
     now_x = chart_x0 + bar_w // 2
-    y = chart_y0
-    while y < chart_y1:
-        draw_r.line((now_x, y, now_x, min(y + 4, chart_y1)), fill=0, width=2)
-        y += 8
-    draw_r.text((now_x + 4, chart_y0 - 2), "now", font=font_small, fill=0)
+    draw_r.polygon(
+        [(now_x - 5, chart_y0 - 12), (now_x + 5, chart_y0 - 12), (now_x, chart_y0 - 3)],
+        fill=0,
+    )
+    now_label_w = draw_r.textlength("now", font=font_small)
+    draw_r.text((now_x - int(now_label_w) // 2, chart_y0 - 26), "now", font=font_small, fill=0)
 
     min_x = chart_x0 + min_idx * (bar_w + bar_gap)
     max_x = chart_x0 + max_idx * (bar_w + bar_gap)
@@ -343,26 +472,26 @@ def draw_price_chart(
         text_x = min(max(chart_x0, (bx0 + bx1) // 2 - int(text_w) // 2), chart_x1 - int(text_w))
         draw_r.text((text_x, bracket_y + 5), bracket_text, font=font_small, fill=0)
 
-    draw_b.text(
-        (10, height - 16),
-        "red = expensive/very expensive (\u25b2)   dashed = now   bracket = cheapest window",
-        font=font_small,
-        fill=0,
-    )
+    if supports_color:
+        legend = "red = expensive/very expensive (\u25b2)   \u25bc = now   bracket = cheapest window"
+    else:
+        legend = "hatched = expensive/very expensive (\u25b2)   \u25bc = now   bracket = cheapest window"
+    draw_b.text((10, height - 16), legend, font=font_small, fill=0)
 
     return black_img, red_img
 
 
-def render_to_display(black_img: Image.Image, red_img: Image.Image) -> None:
-    """Push the rendered images to the physical e-Paper display."""
-    from waveshare_epd import epd7in5b_V2
-
-    epd = epd7in5b_V2.EPD()
+def render_to_display(display: Display, black_img: Image.Image, red_img: Optional[Image.Image]) -> None:
+    """Push the rendered image(s) to the physical e-Paper display."""
+    epd = display.epd
     try:
-        log.info("Initializing display")
+        log.info("Initializing display (%s)", display.name)
         epd.init()
         epd.Clear()
-        epd.display(epd.getbuffer(black_img), epd.getbuffer(red_img))
+        if display.supports_color:
+            epd.display(epd.getbuffer(black_img), epd.getbuffer(red_img))
+        else:
+            epd.display(epd.getbuffer(black_img))
         time.sleep(2)
         log.info("Putting display to sleep")
         epd.sleep()
@@ -370,7 +499,7 @@ def render_to_display(black_img: Image.Image, red_img: Image.Image) -> None:
         log.error("Display IO error: %s", exc)
         raise
     except KeyboardInterrupt:
-        epd7in5b_V2.epdconfig.module_exit(cleanup=True)
+        display.module.epdconfig.module_exit(cleanup=True)
         raise
 
 
@@ -380,6 +509,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--token",
         default=os.environ.get("TIBBER_TOKEN"),
         help="Tibber API token (defaults to TIBBER_TOKEN env var)",
+    )
+    parser.add_argument(
+        "--display",
+        default=os.environ.get("ELECTRICITY_PRICE_DISPLAY", DEFAULT_DISPLAY),
+        help=(
+            "Waveshare display model to render to, matching a module name "
+            "under e-Paper/RaspberryPi_JetsonNano/python/lib/waveshare_epd "
+            f"(default: {DEFAULT_DISPLAY}). Panels with a black+red/yellow "
+            "buffer (e.g. epd7in5b_V2, epd4in2b_V2) get the full red-accent "
+            "chart; plain monochrome panels (e.g. epd7in5_V2) automatically "
+            "fall back to a hatched-fill style for emphasis instead."
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -419,6 +560,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     try:
+        if args.dry_run:
+            display = resolve_display_for_dry_run(args.display)
+        else:
+            display = load_display(args.display)
+    except DisplayError as exc:
+        log.error("%s", exc)
+        return 2
+    log.info(
+        "Using display %s (%dx%d, %s)",
+        display.name, display.width, display.height,
+        "black+red/yellow" if display.supports_color else "monochrome",
+    )
+
+    try:
         log.info("Fetching electricity prices from Tibber")
         all_prices = fetch_tibber_prices(args.token)
     except PriceFetchError as exc:
@@ -439,22 +594,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     font_small = ImageFont.truetype(str(EPD_PIC_DIR / "Font.ttc"), 14)
     font_callout = ImageFont.truetype(str(EPD_PIC_DIR / "Font.ttc"), 22)
 
-    width, height = 800, 480
     black_img, red_img = draw_price_chart(
-        width, height, prices, font_title, font_small, font_callout,
+        display.width, display.height, prices, font_title, font_small, font_callout,
         cheapest_window_hours=args.cheapest_window_hours,
+        supports_color=display.supports_color,
     )
 
     if args.dry_run:
         black_path = f"{args.output}_black.png"
-        red_path = f"{args.output}_red.png"
         black_img.save(black_path)
-        red_img.save(red_path)
-        log.info("Dry run: saved %s and %s", black_path, red_path)
+        log.info("Dry run: saved %s", black_path)
+        if red_img is not None:
+            red_path = f"{args.output}_red.png"
+            red_img.save(red_path)
+            log.info("Dry run: saved %s", red_path)
         return 0
 
     try:
-        render_to_display(black_img, red_img)
+        render_to_display(display, black_img, red_img)
     except Exception as exc:  # noqa: BLE001 - top level catch for unattended runs
         log.error("Failed to render to display: %s", exc)
         return 1

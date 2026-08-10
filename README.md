@@ -56,6 +56,8 @@ The script reuses the Waveshare Python driver and fonts from the
    ```bash
    sudo tee /etc/electricity-price.env >/dev/null <<'EOF'
    TIBBER_TOKEN=your_token_here
+   # Optional: only needed if you're not using the default 7.5" B panel
+   ELECTRICITY_PRICE_DISPLAY=epd7in5b_V2
    EOF
    sudo chmod 600 /etc/electricity-price.env
    ```
@@ -68,6 +70,28 @@ The script reuses the Waveshare Python driver and fonts from the
    ```bash
    sudo TIBBER_TOKEN=your_token_here python3 electricity_price.py
    ```
+
+## Choosing your display model
+
+By default the script targets the 7.5" B black/white/red panel
+(`epd7in5b_V2`). To use a different Waveshare panel, pass `--display` (or set
+`ELECTRICITY_PRICE_DISPLAY`) with the module name from
+`e-Paper/RaspberryPi_JetsonNano/python/lib/waveshare_epd/`, e.g.:
+
+```bash
+python3 electricity_price.py --display epd7in5_V2       # 7.5" monochrome
+python3 electricity_price.py --display epd4in2b_V2      # 4.2" black/red
+```
+
+The script detects at runtime whether the chosen panel has a second
+black+red/yellow buffer. Color-capable panels get the full red-accent chart
+(red bars for expensive/very-expensive hours); plain monochrome panels
+automatically fall back to a diagonally hatched bar style instead, so
+expensive hours are still visually distinct without needing a second ink
+color. `--dry-run` works for any model even without the real hardware
+attached — width/height/color-capability are read from the driver itself
+when possible, or from a small built-in fallback table for previewing on a
+non-Pi machine.
 
 ## Installing the systemd timer (runs hourly)
 
